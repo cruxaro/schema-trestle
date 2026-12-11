@@ -48,7 +48,7 @@ jobs:
           mkdir -p "dist/schema-trestle-0.1.0-$TARGET"
           pkg="dist/schema-trestle-0.1.0-$TARGET"
           CGO_ENABLED=0 go build -trimpath -o "$pkg/schema-trestle" .
-          cp README.md LICENSE "$pkg/"
+          cp README.md LICENSE SECURITY.md CHANGELOG.md THIRD_PARTY_LICENSES.txt "$pkg/"
           cp -R examples docs "$pkg/"
           cd "$pkg"
           ./schema-trestle version

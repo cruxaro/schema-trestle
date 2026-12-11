@@ -19,6 +19,15 @@ Try an incompatible plan and inspect the reported phase and SQLSTATE.
 ./schema-trestle run --pg-bin "$(pg_config --bindir)" --format json examples/incompatible-default.json
 ```
 
+The premature-contract example reported this result on PostgreSQL 18.7.
+
+```text
+failed   early-contract  (2 concurrent PostgreSQL backends)
+    legacy/stale-client verify-legacy-state [42703] expected column is absent
+
+First failure: early-contract
+```
+
 | Fixture | First failure |
 | --- | --- |
 | [Required field](examples/required-field.json) | Existing rows have no value for a newly required column |
@@ -31,7 +40,7 @@ Try an incompatible plan and inspect the reported phase and SQLSTATE.
 
 Use a small synthetic fixture and version-specific SQL probes that represent your application's behavior. Give each phase its migration steps, active clients, and checks for the committed state. The [plan format](docs/format.md) documents allowed SQL, named arguments, scalar expectations, and reports.
 
-Each run creates its own cluster with TCP disabled. The CLI accepts no database URL. Probes execute under an isolated database role and only connect through the generated Unix socket. Migrations run before the overlapping application probes in each phase. Results apply to the supplied data and transactions. See the [design notes](docs/design.md) for isolation and timing limits.
+Each run creates its own cluster with TCP disabled. The CLI accepts no database URL. Probes execute under an isolated database role and only connect through the generated Unix socket. Migrations run before the overlapping application probes in each phase. The migrations and probes share one isolated role, so the results cover schema and data behavior under that role. See the [design notes](docs/design.md) for isolation and timing limits.
 
 ## Build and verify
 
@@ -44,4 +53,4 @@ TRESTLE_TEST_PG_BIN="$(pg_config --bindir)" go test ./...
 
 CI rehearses the compatible and incompatible samples using PostgreSQL 16 on Ubuntu x86-64 and PostgreSQL 18 on Apple Silicon macOS. The integration suite verifies first failure, concurrent backend count, transactional rollback, single-statement execution, and socket isolation with inherited connection settings present.
 
-[Security](SECURITY.md) · [MIT license](LICENSE)
+[Security](SECURITY.md) · [MIT license](LICENSE) · [Third-party licenses](THIRD_PARTY_LICENSES.txt) · [Changelog](CHANGELOG.md)
