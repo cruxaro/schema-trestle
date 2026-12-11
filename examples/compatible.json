@@ -1,0 +1,196 @@
+{
+  "version": 1,
+  "title": "Library service desk rollout",
+  "setup": [
+    {
+      "id": "create-queue",
+      "sql": "CREATE TABLE requests (request_key text PRIMARY KEY, state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued','served')))"
+    },
+    {
+      "id": "seed-requests",
+      "sql": "INSERT INTO requests (request_key, state) VALUES ('seed-new','queued'), ('seed-done','served')"
+    }
+  ],
+  "applications": {
+    "legacy": {
+      "create-request": [
+        {
+          "id": "write-legacy-request",
+          "sql": "INSERT INTO requests (request_key) VALUES ($1::text)",
+          "params": [
+            "request"
+          ]
+        },
+        {
+          "id": "verify-legacy-state",
+          "sql": "SELECT state FROM requests WHERE request_key = $1::text",
+          "params": [
+            "request"
+          ],
+          "expect": "queued"
+        }
+      ]
+    },
+    "bridge": {
+      "create-request": [
+        {
+          "id": "write-both-columns",
+          "sql": "INSERT INTO requests (request_key, state, stage) VALUES ($1::text, 'queued', 'waiting')",
+          "params": [
+            "request"
+          ]
+        },
+        {
+          "id": "verify-canonical-view",
+          "sql": "SELECT COALESCE(stage, CASE state WHEN 'queued' THEN 'waiting' ELSE 'served' END) FROM requests WHERE request_key = $1::text",
+          "params": [
+            "request"
+          ],
+          "expect": "waiting"
+        }
+      ]
+    },
+    "canonical": {
+      "create-request": [
+        {
+          "id": "write-canonical-request",
+          "sql": "INSERT INTO requests (request_key, stage) VALUES ($1::text, 'waiting')",
+          "params": [
+            "request"
+          ]
+        },
+        {
+          "id": "verify-canonical-stage",
+          "sql": "SELECT stage FROM requests WHERE request_key = $1::text",
+          "params": [
+            "request"
+          ],
+          "expect": "waiting"
+        }
+      ]
+    }
+  },
+  "phases": [
+    {
+      "id": "legacy-baseline",
+      "migration": [],
+      "clients": [
+        {
+          "id": "legacy-client",
+          "version": "legacy",
+          "probe": "create-request",
+          "arguments": {
+            "request": "baseline"
+          }
+        }
+      ],
+      "assertions": [
+        {
+          "id": "baseline-count",
+          "sql": "SELECT count(*) FROM requests",
+          "expect": 3
+        }
+      ]
+    },
+    {
+      "id": "expand-and-overlap",
+      "migration": [
+        {
+          "id": "add-stage",
+          "sql": "ALTER TABLE requests ADD COLUMN stage text CHECK (stage IN ('waiting','served'))"
+        }
+      ],
+      "clients": [
+        {
+          "id": "legacy-client",
+          "version": "legacy",
+          "probe": "create-request",
+          "arguments": {
+            "request": "overlap-old"
+          }
+        },
+        {
+          "id": "bridge-client",
+          "version": "bridge",
+          "probe": "create-request",
+          "arguments": {
+            "request": "overlap-new"
+          }
+        }
+      ],
+      "assertions": [
+        {
+          "id": "both-writes-committed",
+          "sql": "SELECT count(*) FROM requests WHERE request_key IN ('overlap-old','overlap-new')",
+          "expect": 2
+        },
+        {
+          "id": "legacy-can-read-bridge-write",
+          "sql": "SELECT state FROM requests WHERE request_key='overlap-new'",
+          "expect": "queued"
+        }
+      ]
+    },
+    {
+      "id": "backfill-and-retire-legacy",
+      "migration": [
+        {
+          "id": "map-legacy-state",
+          "sql": "UPDATE requests SET stage=CASE state WHEN 'queued' THEN 'waiting' ELSE 'served' END WHERE stage IS NULL"
+        },
+        {
+          "id": "require-stage",
+          "sql": "ALTER TABLE requests ALTER COLUMN stage SET NOT NULL"
+        }
+      ],
+      "clients": [
+        {
+          "id": "canonical-client",
+          "version": "canonical",
+          "probe": "create-request",
+          "arguments": {
+            "request": "new-only"
+          }
+        }
+      ],
+      "assertions": [
+        {
+          "id": "preserve-completed-request",
+          "sql": "SELECT stage FROM requests WHERE request_key='seed-done'",
+          "expect": "served"
+        }
+      ]
+    },
+    {
+      "id": "contract",
+      "migration": [
+        {
+          "id": "remove-legacy-state",
+          "sql": "ALTER TABLE requests DROP COLUMN state"
+        }
+      ],
+      "clients": [
+        {
+          "id": "canonical-client",
+          "version": "canonical",
+          "probe": "create-request",
+          "arguments": {
+            "request": "contracted"
+          }
+        }
+      ],
+      "assertions": [
+        {
+          "id": "waiting-count",
+          "sql": "SELECT count(*) FROM requests WHERE stage='waiting'",
+          "expect": 6
+        },
+        {
+          "id": "served-count",
+          "sql": "SELECT count(*) FROM requests WHERE stage='served'",
+          "expect": 1
+        }
+      ]
+    }
+  ]
+}

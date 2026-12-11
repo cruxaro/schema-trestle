@@ -1,0 +1,66 @@
+name: Verify
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+          - os: macos-15
+            target: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Locate native PostgreSQL binaries
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            bin="$(brew --prefix postgresql@18)/bin"
+            if [[ ! -x "$bin/postgres" ]]; then brew install postgresql@18; fi
+          else
+            bin=/usr/lib/postgresql/16/bin
+            if [[ ! -x "$bin/postgres" ]]; then
+              sudo apt-get update -q
+              sudo apt-get install -y --no-install-recommends postgresql-16
+            fi
+          fi
+          "$bin/postgres" --version
+          echo "TRESTLE_TEST_PG_BIN=$bin" >> "$GITHUB_ENV"
+      - run: go vet ./...
+      - run: go test -race -count=1 -v ./...
+      - name: Build and rehearse the standalone package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p "dist/schema-trestle-0.1.0-$TARGET"
+          pkg="dist/schema-trestle-0.1.0-$TARGET"
+          CGO_ENABLED=0 go build -trimpath -o "$pkg/schema-trestle" .
+          cp README.md LICENSE "$pkg/"
+          cp -R examples docs "$pkg/"
+          cd "$pkg"
+          ./schema-trestle version
+          ./schema-trestle run --pg-bin "$TRESTLE_TEST_PG_BIN" examples/compatible.json
+          status=0
+          ./schema-trestle run --pg-bin "$TRESTLE_TEST_PG_BIN" --format json examples/premature-contract.json > "$RUNNER_TEMP/trestle-failure.json" || status=$?
+          test "$status" = 1
+          jq -e '.first_failure == "early-contract" and .phases[-1].concurrent_backends == 2 and .phases[-1].clients[0].steps[0].sqlstate == "42703"' "$RUNNER_TEMP/trestle-failure.json"
+          cd ..
+          tar -czf "schema-trestle-0.1.0-$TARGET.tar.gz" "schema-trestle-0.1.0-$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trestle-${{ matrix.target }}
+          path: dist/schema-trestle-0.1.0-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
