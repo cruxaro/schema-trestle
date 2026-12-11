@@ -4,7 +4,7 @@ Schema Trestle rehearses PostgreSQL schema changes while multiple application ve
 
 ## Run a rehearsal
 
-Install PostgreSQL 16 through 18 and unpack the binary for your platform from the GitHub release. Put `initdb` and `postgres` on PATH or pass their directory with `--pg-bin`.
+Install PostgreSQL 16 or 18 and unpack the binary for your platform from the GitHub release. Put `initdb` and `postgres` on PATH or pass their directory with `--pg-bin`.
 
 ```sh
 ./schema-trestle run --pg-bin "$(pg_config --bindir)" examples/compatible.json

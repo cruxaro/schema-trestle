@@ -33,7 +33,7 @@ func writeReport(out io.Writer, report Report, format string) error {
 	failure.printf("%s\nPostgreSQL %s\n\n", report.Title, report.PostgreSQL)
 	writeSteps := func(prefix string, reports []StepReport) {
 		for _, step := range reports {
-			if step.Status != "failed" {
+			if step.Status != "failed" && step.Status != "error" {
 				continue
 			}
 			if step.SQLState != "" {

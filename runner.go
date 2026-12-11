@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,13 +70,33 @@ func failed(id string, err error) StepReport {
 	var server *pgconn.PgError
 	if errors.As(err, &server) {
 		report.SQLState = server.Code
-		if reason := databaseReasons[server.Code]; reason != "" {
+		if strings.HasPrefix(server.Code, "08") || server.Code == "57P01" || server.Code == "57P02" || server.Code == "57P03" {
+			report.Status, report.Reason = "error", "private PostgreSQL connection was interrupted"
+		} else if reason := databaseReasons[server.Code]; reason != "" {
 			report.Reason = reason
 		}
 	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		report.Reason = "operation canceled or timed out"
+		report.Status, report.Reason = "error", "operation canceled or timed out"
+	} else {
+		var transport net.Error
+		if errors.As(err, &transport) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+			report.Status, report.Reason = "error", "private PostgreSQL transport failed"
+		}
 	}
 	return report
+}
+
+func infrastructureStep(id, reason string) StepReport {
+	return StepReport{ID: id, Status: "error", Reason: reason}
+}
+
+func resultStatus(steps []StepReport) string {
+	for _, step := range steps {
+		if step.Status != "passed" {
+			return step.Status
+		}
+	}
+	return "passed"
 }
 
 func rollback(tx pgx.Tx) {
@@ -178,7 +201,7 @@ func executeTransaction(ctx context.Context, cluster *Cluster, steps []SQLStep, 
 	}
 	conn, err := cluster.connect(ctx, planDatabase, planUser)
 	if err != nil {
-		return []StepReport{failed("connect", err)}, false
+		return []StepReport{infrastructureStep("connect", "could not open a private PostgreSQL connection")}, false
 	}
 	defer closeConnection(conn)
 
@@ -188,7 +211,7 @@ func executeTransaction(ctx context.Context, cluster *Cluster, steps []SQLStep, 
 	}
 	tx, err := conn.BeginTx(ctx, options)
 	if err != nil {
-		return []StepReport{failed("begin", err)}, false
+		return []StepReport{infrastructureStep("begin", "could not start a transaction in the private cluster")}, false
 	}
 	defer rollback(tx)
 	return runSteps(ctx, tx, steps, Client{})
@@ -214,15 +237,15 @@ func overlap(ctx context.Context, cluster *Cluster, plan Plan, clients []Client)
 	for i := range clients {
 		conn, err := cluster.connect(ctx, planDatabase, planUser)
 		if err != nil {
-			results[i].Status = "failed"
-			results[i].Steps = []StepReport{failed("connect", err)}
+			results[i].Status = "error"
+			results[i].Steps = []StepReport{infrastructureStep("connect", "could not open a private PostgreSQL connection")}
 			return results, 0, false
 		}
 		connections = append(connections, conn)
 		tx, err := conn.Begin(ctx)
 		if err != nil {
-			results[i].Status = "failed"
-			results[i].Steps = []StepReport{failed("begin", err)}
+			results[i].Status = "error"
+			results[i].Steps = []StepReport{infrastructureStep("begin", "could not start a transaction in the private cluster")}
 			return results, 0, false
 		}
 		backends[conn.PgConn().PID()] = true
@@ -239,16 +262,13 @@ func overlap(ctx context.Context, cluster *Cluster, plan Plan, clients []Client)
 				rollback(txs[i])
 			}
 			results[i].Steps = steps
-			results[i].Status = "passed"
-			if !success {
-				results[i].Status = "failed"
-			}
+			results[i].Status = resultStatus(steps)
 		})
 	}
 	close(start)
 	wait.Wait()
 	for _, result := range results {
-		if result.Status == "failed" {
+		if result.Status != "passed" {
 			return results, len(backends), false
 		}
 	}
@@ -297,9 +317,15 @@ func runPlan(parent context.Context, cluster *Cluster, plan Plan) (Report, error
 	var passed bool
 	report.Setup, passed = executeTransaction(ctx, cluster, plan.Setup, false)
 	if !passed {
+		if err := cluster.executionLimit(ctx); err != nil {
+			return report, err
+		}
+		if resultStatus(report.Setup) == "error" {
+			return report, errors.New("private PostgreSQL failed during fixture setup")
+		}
 		report.Status = "failed"
 		report.FirstFailure = "setup"
-		return report, context.Cause(ctx)
+		return report, nil
 	}
 	for i, phase := range plan.Phases {
 		next := &report.Phases[i]
@@ -311,13 +337,20 @@ func runPlan(parent context.Context, cluster *Cluster, plan Plan) (Report, error
 		if passed {
 			next.Assertions, passed = executeTransaction(ctx, cluster, phase.Assertions, true)
 		}
+		if err := cluster.executionLimit(ctx); err != nil {
+			next.Status = "error"
+			return report, fmt.Errorf("rehearsal interrupted in %s: %w", phase.ID, err)
+		}
 		if !passed {
-			next.Status = "failed"
-			report.Status = "failed"
-			report.FirstFailure = phase.ID
-			if cause := context.Cause(ctx); cause != nil {
-				return report, fmt.Errorf("rehearsal interrupted: %w", cause)
+			infrastructureFailure := resultStatus(next.Migration) == "error" || resultStatus(next.Assertions) == "error"
+			for _, client := range next.Clients {
+				infrastructureFailure = infrastructureFailure || client.Status == "error"
 			}
+			if infrastructureFailure {
+				next.Status = "error"
+				return report, fmt.Errorf("private PostgreSQL failed during phase %s", phase.ID)
+			}
+			next.Status, report.Status, report.FirstFailure = "failed", "failed", phase.ID
 			break
 		}
 	}

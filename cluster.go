@@ -93,18 +93,15 @@ func (c *Cluster) start(ctx context.Context) error {
 	config := "listen_addresses = ''\nport = 5432\nunix_socket_directories = '" + c.socket + "'\n" +
 		"unix_socket_permissions = 0700\nmax_connections = 14\nshared_buffers = 16MB\n" +
 		"work_mem = 1MB\nmax_parallel_workers = 0\nautovacuum = off\n" +
+		"logging_collector = off\nlog_destination = 'stderr'\n" +
 		"log_statement = 'none'\nlog_min_error_statement = 'panic'\n"
 	if err := os.WriteFile(filepath.Join(c.data, "postgresql.auto.conf"), []byte(config), 0o600); err != nil {
 		return err
 	}
-	log, err := os.OpenFile(filepath.Join(c.root, "postgres.log"), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	defer log.Close()
+	// Backend diagnostics can include SQL or row values. Keep its streams
+	// discarded and report only the runner's sanitized PostgreSQL outcomes.
 	server := exec.Command(filepath.Join(c.bin, "postgres"), "-D", c.data)
 	server.Env = c.environment()
-	server.Stdout, server.Stderr = log, log
 	if err := server.Start(); err != nil {
 		return fmt.Errorf("could not start PostgreSQL: %w", err)
 	}
@@ -231,4 +228,14 @@ func (c *Cluster) withinBudget() bool {
 		}
 		return nil
 	}) == nil
+}
+
+func (c *Cluster) executionLimit(ctx context.Context) error {
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	if !c.withinBudget() {
+		return errors.New("private cluster exceeded its disk budget or could not be measured")
+	}
+	return context.Cause(ctx)
 }

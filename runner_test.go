@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func startTestCluster(t *testing.T) *Cluster {
@@ -153,5 +157,43 @@ func TestPlanValidationRejectsConnectionSettings(t *testing.T) {
 	}
 	if _, err := loadPlan(input); err == nil {
 		t.Fatal("accepted a connection setting")
+	}
+}
+
+func TestTransportErrorsAreNotCompatibilityFailures(t *testing.T) {
+	for _, err := range []error{
+		context.Canceled,
+		&net.OpError{Op: "read", Net: "unix", Err: io.EOF},
+		&pgconn.PgError{Code: "57P01", Message: "server is shutting down"},
+		&pgconn.PgError{Code: "08006", Message: "connection failure"},
+	} {
+		if report := failed("probe", err); report.Status != "error" {
+			t.Errorf("reported infrastructure failure as %s: %v", report.Status, err)
+		}
+	}
+	if report := failed("probe", &pgconn.PgError{Code: "23502"}); report.Status != "failed" {
+		t.Errorf("constraint failure reported as %s", report.Status)
+	}
+}
+
+func TestFinalLimitChecksDiskAndCancellation(t *testing.T) {
+	cluster := &Cluster{root: t.TempDir()}
+	if err := cluster.executionLimit(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cluster.root, "sparse-test-relation")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, clusterByteLimit+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := cluster.executionLimit(context.Background()); err == nil {
+		t.Fatal("accepted an over-budget cluster between periodic measurements")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := cluster.executionLimit(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("final limit returned %v instead of cancellation", err)
 	}
 }
